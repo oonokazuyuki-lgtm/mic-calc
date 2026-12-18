@@ -2,10 +2,6 @@ import streamlit as st
 import pandas as pd
 import math
 import datetime
-import os
-import unicodedata
-import gspread
-from google.oauth2.service_account import Credentials
 
 st.set_page_config(page_title="マイク料金見積シミュレータ", page_icon="🎤", layout="wide")
 
@@ -21,76 +17,6 @@ st.markdown("""
     }
 </style>
 """, unsafe_allow_html=True)
-
-# Googleスプレッドシートに保存する関数
-def save_to_google_sheet(record):
-    try:
-        scopes = [
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive"
-        ]
-        creds = Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"],
-            scopes=scopes
-        )
-        client = gspread.authorize(creds)
-        spreadsheet_name = st.secrets.get("SPREADSHEET_NAME", "見積履歴")
-        sheet = client.open(spreadsheet_name).sheet1
-        
-        # 保存する順序を指定
-        row_data = [
-            record.get("保存日時", ""),
-            record.get("宴席名", ""),
-            record.get("担当者名", ""),
-            record.get("利用日付", ""),
-            record.get("会場名", ""),
-            record.get("開始時間", ""),
-            record.get("終了時間", ""),
-            record.get("有線マイク本数", 0),
-            record.get("ワイヤレスマイク本数", 0),
-            record.get("ピンマイク本数", 0),
-            record.get("概算合計金額", 0),
-            record.get("概算合計金額(税込)", 0)
-        ]
-        sheet.append_row(row_data)
-        return True, "✅ Googleスプレッドシートにも保存しました！"
-    except Exception as e:
-        return False, f"⚠️ スプレッドシート保存エラー: {e}"
-
-# 履歴保存用のCSVファイルパス
-HISTORY_FILE = "estimates_history.csv"
-
-# 履歴データを読み込む関数
-def load_history():
-    if os.path.exists(HISTORY_FILE):
-        try:
-            return pd.read_csv(HISTORY_FILE)
-        except Exception:
-            return pd.DataFrame()
-    return pd.DataFrame()
-
-# 履歴データを保存する関数
-def save_history(record):
-    df_hist = load_history()
-    new_df = pd.DataFrame([record])
-    if df_hist.empty:
-        df_hist = new_df
-    else:
-        df_hist = pd.concat([df_hist, new_df], ignore_index=True)
-    df_hist.to_csv(HISTORY_FILE, index=False, encoding="utf-8-sig")
-
-# 特定の履歴を削除する関数（保存日時で一致判定）
-def delete_history_by_timestamp(timestamp):
-    df_hist = load_history()
-    if not df_hist.empty and "保存日時" in df_hist.columns:
-        df_hist = df_hist[df_hist["保存日時"] != timestamp]
-        df_hist.to_csv(HISTORY_FILE, index=False, encoding="utf-8-sig")
-
-# 全角・半角・大文字・小文字を揃えて正規化する関数
-def normalize_text(text):
-    if not isinstance(text, str):
-        text = str(text) if text is not None else ""
-    return unicodedata.normalize('NFKC', text).lower()
 
 # データ読み込みおよび会場名の置換マップ定義
 NAME_MAPPING = {
@@ -123,93 +49,20 @@ try:
     data = load_data()
     venues = list(data.keys())
 
-    # --- 📜 過去ログ読み込み＆全角半角あいまい検索・削除エリア ---
-    st.markdown("### 📜 過去の見積履歴")
-    df_history = load_history()
-
-    # セッション状態の初期化
-    if "loaded_data" not in st.session_state:
-        st.session_state["loaded_data"] = None
-
-    if not df_history.empty:
-        st.caption("💡 **【検索のご案内】** 表示数は初期状態で直近件数に制限されていますが、検索バーに文字・数字を入力していただくことで、100件目以降の過去データも含めてすべての履歴から検索・呼び出しが可能です。")
-        
-        col_s1, col_s2 = st.columns([1, 2])
-        with col_s1:
-            search_query = st.text_input(
-                "🔍 履歴検索（宴席名・担当者名・日付・会場など）", 
-                value="", 
-                placeholder="例: 「 Party 」「 Tanaka 」「 ＡＢＣ 」「 23 」など"
-            )
-            
-        filtered_df = df_history.copy()
-        
-        if search_query.strip():
-            q = normalize_text(search_query.strip())
-            mask = (
-                filtered_df["宴席名"].apply(normalize_text).str.contains(q, regex=False) |
-                filtered_df["担当者名"].fillna("").apply(normalize_text).str.contains(q, regex=False) |
-                filtered_df["利用日付"].apply(normalize_text).str.contains(q, regex=False) |
-                filtered_df["会場名"].apply(normalize_text).str.contains(q, regex=False) |
-                filtered_df["保存日時"].apply(normalize_text).str.contains(q, regex=False)
-            )
-            filtered_df = filtered_df[mask]
-            label_prefix = f"（検索結果: {len(filtered_df)}件）"
-        else:
-            filtered_df = filtered_df.tail(20)
-            label_prefix = f"（直近{len(filtered_df)}件を表示中）"
-
-        with col_s2:
-            if not filtered_df.empty:
-                history_options = ["（選択してください）"] + [
-                    f"【{row['利用日付']}】{row['宴席名']} / 担当:{row.get('担当者名', '未入力')}（会場: {row['会場名']} / 保存: {row['保存日時']}）"
-                    for _, row in filtered_df.iloc[::-1].iterrows()
-                ]
-                selected_hist = st.selectbox(f"検索結果から呼び出す {label_prefix}:", history_options)
-                
-                if selected_hist != "（選択してください）":
-                    selected_idx = history_options.index(selected_hist) - 1
-                    target_row = filtered_df.iloc[::-1].iloc[selected_idx]
-                    
-                    col_btn1, col_btn2 = st.columns([2, 1])
-                    with col_btn1:
-                        if st.button("📋 このデータをフォームに呼び出す", use_container_width=True):
-                            st.session_state["loaded_data"] = target_row.to_dict()
-                            st.success(f"「{target_row['宴席名']}」の見積データを呼び出しました。下のフォームに反映されています。")
-                    with col_btn2:
-                        if st.button("🗑️ 選択中の履歴を削除", type="secondary", use_container_width=True):
-                            delete_history_by_timestamp(target_row["保存日時"])
-                            st.session_state["loaded_data"] = None
-                            st.toast("🗑️ 履歴を1件削除しました！", icon="🧹")
-                            st.rerun()
-            else:
-                st.warning("⚠️ 該当する見積履歴が見つかりませんでした。文字や数字を変えてお試しください。")
-    else:
-        st.caption("※まだ保存された過去の履歴はありません。")
-
-    st.markdown("---")
-
-    loaded = st.session_state.get("loaded_data", {}) or {}
-
     # 0. 宴席情報・基本情報の入力
     st.subheader("📝 宴席情報・基本情報")
     col_info1, col_info2 = st.columns(2)
     with col_info1:
-        default_banquet = loaded.get("宴席名", "")
-        banquet_name = st.text_input("宴席名（手入力）", value=default_banquet, placeholder="例：〇〇株式会社 様 ご利用")
-        
-        default_staff = loaded.get("担当者名", "")
-        staff_name = st.text_input("担当者名（アルファベット手入力）", value=default_staff, placeholder="例：Tanaka / John Smith")
+        banquet_name = st.text_input("宴席名（手入力）", value="", placeholder="例：〇〇株式会社 様 ご利用")
+        staff_name = st.text_input("担当者名（アルファベット手入力）", value="", placeholder="例：Tanaka / John Smith")
 
     with col_info2:
-        default_date = datetime.datetime.strptime(loaded["利用日付"], "%Y-%m-%d").date() if "利用日付" in loaded else datetime.date.today()
-        event_date = st.date_input("利用日付", value=default_date)
+        event_date = st.date_input("利用日付", value=datetime.date.today())
         
     st.markdown("---")
     
     # 1. 会場選択
-    default_venue_idx = venues.index(loaded["会場名"]) if "会場名" in loaded and loaded["会場名"] in venues else 0
-    selected_venue = st.selectbox("📍 会場を選択してください", venues, index=default_venue_idx)
+    selected_venue = st.selectbox("📍 会場を選択してください", venues, index=0)
     
     df = data[selected_venue]
     
@@ -219,9 +72,9 @@ try:
         col = next((c for c in df.columns if col_keyword in str(c)), None)
         return safe_int(first_row[col]) if col else 0
 
-    default_wired = loaded.get("有線マイク本数", max(1, get_base_qty("基本有線")))
-    default_wireless = loaded.get("ワイヤレスマイク本数", get_base_qty("基本ワイヤレス"))
-    default_pin = loaded.get("ピンマイク本数", get_base_qty("基本ピン"))
+    default_wired = max(1, get_base_qty("基本有線"))
+    default_wireless = get_base_qty("基本ワイヤレス")
+    default_pin = get_base_qty("基本ピン")
 
     st.markdown("---")
     
@@ -233,15 +86,12 @@ try:
         time_options.append(f"{h:02d}:00")
         if h < 23:
             time_options.append(f"{h:02d}:30")
-    
-    start_idx = time_options.index(loaded["開始時間"]) if "開始時間" in loaded and loaded["開始時間"] in time_options else 2
-    end_idx = time_options.index(loaded["終了時間"]) if "終了時間" in loaded and loaded["終了時間"] in time_options else 14
 
     col_t1, col_t2 = st.columns(2)
     with col_t1:
-        start_time_str = st.selectbox("幹事来館時間", time_options, index=start_idx, key="start_time")
+        start_time_str = st.selectbox("幹事来館時間", time_options, index=2, key="start_time")
     with col_t2:
-        end_time_str = st.selectbox("終了時間", time_options, index=end_idx, key="end_time")
+        end_time_str = st.selectbox("終了時間", time_options, index=14, key="end_time")
         
     start_h, start_m = map(int, start_time_str.split(":"))
     end_h, end_m = map(int, end_time_str.split(":"))
@@ -313,38 +163,8 @@ try:
         # 消費税（10%）の計算
         calc_tax_included_price = math.floor(calc_total_price * 1.10)
         
-        col_res1, col_res2 = st.columns([3, 1])
-        with col_res1:
-            op_note_str = " (※オペレーター料金除く)" if op_price > 0 else ""
-            st.success(f"### **概算合計金額: {calc_total_price:,} 円 (税込: {calc_tax_included_price:,} 円)**{op_note_str}")
-        with col_res2:
-            if st.button("💾 この見積を履歴に保存", use_container_width=True):
-                record = {
-                    "保存日時": datetime.datetime.now().strftime("%Y/%m/%d %H:%M"),
-                    "宴席名": banquet_name if banquet_name.strip() else "（未入力）",
-                    "担当者名": staff_name if staff_name.strip() else "（未入力）",
-                    "利用日付": event_date.strftime("%Y-%m-%d"),
-                    "会場名": selected_venue,
-                    "開始時間": start_time_str,
-                    "終了時間": end_time_str,
-                    "有線マイク本数": req_wired,
-                    "ワイヤレスマイク本数": req_wireless,
-                    "ピンマイク本数": req_pin,
-                    "概算合計金額": calc_total_price,
-                    "概算合計金額(税込)": calc_tax_included_price
-                }
-                # CSV保存
-                save_history(record)
-                
-                # Googleスプレッドシート保存
-                success, msg = save_to_google_sheet(record)
-                
-                st.toast("✅ 見積履歴に保存しました！", icon="🎉")
-                if success:
-                    st.toast(msg, icon="📊")
-                else:
-                    st.warning(msg)
-                st.rerun()
+        op_note_str = " (※オペレーター料金除く)" if op_price > 0 else ""
+        st.success(f"### **概算合計金額: {calc_total_price:,} 円 (税込: {calc_tax_included_price:,} 円)**{op_note_str}")
 
         if '連絡' in row and str(row['連絡']).strip() in ['〇', '○', '1']:
             if op_price > 0:
